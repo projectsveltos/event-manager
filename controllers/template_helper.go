@@ -30,7 +30,7 @@ import (
 )
 
 func getTemplateFuncMap(useTextTemplate bool, logger logr.Logger) template.FuncMap {
-	templateFuncMap := funcmap.SveltosFuncMap(useTextTemplate)
+	templateFuncMap := funcmap.SveltosSandboxedFuncMap(useTextTemplate)
 
 	templateFuncMap["getResource"] = func(u map[string]interface{}) map[string]interface{} {
 		uObject := resetFields(u)
