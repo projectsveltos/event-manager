@@ -37,6 +37,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset/scheme"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -61,6 +62,7 @@ import (
 	logs "github.com/projectsveltos/libsveltos/lib/logsettings"
 	"github.com/projectsveltos/libsveltos/lib/pullmode"
 	"github.com/projectsveltos/libsveltos/lib/randutils"
+	"github.com/projectsveltos/libsveltos/lib/roles"
 	"github.com/projectsveltos/libsveltos/lib/sharding"
 )
 
@@ -1166,11 +1168,20 @@ func deployEventSource(ctx context.Context, c client.Client,
 		}
 	}
 
+	// sveltos-agent impersonates the ServiceAccount representing the tenant admin, in the namespace chosen by
+	// the RoleRequest, when fetching resources
+	managedClusterSANamespace, err := getManagedClusterServiceAccountNamespace(ctx, c, clusterNamespace, clusterName,
+		clusterType, currentEventSource.Labels)
+	if err != nil {
+		logger.V(logs.LogInfo).Error(err, "failed to get the ServiceAccount namespace in the managed cluster")
+		return err
+	}
+
 	// classifier installs sveltos-agent and CRDs it needs, including
 	// EventSource and EventReport CRDs.
 
 	err = createOrUpdateEventSource(ctx, remoteClient, eventTrigger, currentEventSource,
-		clusterNamespace, clusterName, isPullMode, logger)
+		clusterNamespace, clusterName, managedClusterSANamespace, isPullMode, logger)
 	if err != nil {
 		logger.V(logs.LogInfo).Error(err, "failed to create/update EventSource")
 		return err
@@ -1189,8 +1200,48 @@ func deployEventSource(ctx context.Context, c client.Client,
 	return nil
 }
 
+// getManagedClusterServiceAccountNamespace returns the namespace, in the managed cluster, of the ServiceAccount
+// representing the tenant admin that created the resource with labels. A RoleRequest can ask for this ServiceAccount
+// to be created in a namespace other than the Sveltos one.
+// Returns an empty string if resource was not created by a tenant admin, or no RoleRequest chose a namespace.
+func getManagedClusterServiceAccountNamespace(ctx context.Context, c client.Client,
+	clusterNamespace, clusterName string, clusterType libsveltosv1beta1.ClusterType,
+	labels map[string]string) (string, error) {
+
+	saName := labels[libsveltosv1beta1.ServiceAccountNameLabel]
+	if saName == "" {
+		return "", nil
+	}
+	saNamespace := labels[libsveltosv1beta1.ServiceAccountNamespaceLabel]
+
+	namespace, err := roles.GetServiceAccountNamespaceInManagedCluster(ctx, c,
+		getClusterRef(clusterNamespace, clusterName, clusterType), saNamespace, saName, "")
+	if err != nil {
+		if meta.IsNoMatchError(err) {
+			// RoleRequest CRD is not installed: no tenant admin can have asked for a namespace
+			return "", nil
+		}
+		return "", err
+	}
+	return namespace, nil
+}
+
+// getEventSourceAnnotations returns the annotations for an EventSource deployed in a managed cluster.
+// Annotations are never copied from the EventSource created by the tenant admin: sveltos-agent trusts
+// the namespace of the ServiceAccount to impersonate, so only Sveltos can set it.
+func getEventSourceAnnotations(managedClusterSANamespace string) map[string]string {
+	eventSourceAnnotations := map[string]string{
+		libsveltosv1beta1.DeployedBySveltosAnnotation: deployedBySveltosTrueValue,
+	}
+	if managedClusterSANamespace != "" {
+		eventSourceAnnotations[libsveltosv1beta1.ManagedClusterServiceAccountNamespaceAnnotation] = managedClusterSANamespace
+	}
+	return eventSourceAnnotations
+}
+
 func createOrUpdateEventSource(ctx context.Context, remoteClient client.Client, resource *v1beta1.EventTrigger,
-	eventSource *libsveltosv1beta1.EventSource, clusterNamespace, clusterName string, isPullMode bool, logger logr.Logger) error {
+	eventSource *libsveltosv1beta1.EventSource, clusterNamespace, clusterName, managedClusterSANamespace string,
+	isPullMode bool, logger logr.Logger) error {
 
 	logger = logger.WithValues("eventSource", eventSource.Name)
 
@@ -1203,9 +1254,7 @@ func createOrUpdateEventSource(ctx context.Context, remoteClient client.Client, 
 			// Copy labels. If admin-label is set, sveltos-agent will impersonate
 			// ServiceAccount representing the tenant admin when fetching resources
 			currentEventSource.Labels = eventSource.Labels
-			currentEventSource.Annotations = map[string]string{
-				libsveltosv1beta1.DeployedBySveltosAnnotation: deployedBySveltosTrueValue,
-			}
+			currentEventSource.Annotations = getEventSourceAnnotations(managedClusterSANamespace)
 			k8s_utils.AddOwnerReference(currentEventSource, resource)
 			return remoteClient.Update(ctx, currentEventSource)
 		}
@@ -1215,16 +1264,14 @@ func createOrUpdateEventSource(ctx context.Context, remoteClient client.Client, 
 		// Copy labels. If admin-label is set, sveltos-agent will impersonate
 		// ServiceAccount representing the tenant admin when fetching resources
 		currentEventSource.Labels = eventSource.Labels
-		currentEventSource.Annotations = map[string]string{
-			libsveltosv1beta1.DeployedBySveltosAnnotation: deployedBySveltosTrueValue,
-		}
+		currentEventSource.Annotations = getEventSourceAnnotations(managedClusterSANamespace)
 		k8s_utils.AddOwnerReference(currentEventSource, resource)
 
 		logger.V(logs.LogDebug).Info("creating eventSource")
 		return remoteClient.Create(ctx, currentEventSource)
 	}
 
-	toDeployEventSource := getEventSourceToDeploy(eventSource)
+	toDeployEventSource := getEventSourceToDeploy(eventSource, managedClusterSANamespace)
 	unstructuredObj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(&toDeployEventSource)
 	if err != nil {
 		logger.V(logs.LogDebug).Error(err, "failed to convert eventSource instance to unstructured")
@@ -1239,13 +1286,16 @@ func createOrUpdateEventSource(ctx context.Context, remoteClient client.Client, 
 		v1beta1.EventTriggerKind, resource.Name, v1beta1.FeatureEventTrigger, resources, false, logger)
 }
 
-func getEventSourceToDeploy(eventSource *libsveltosv1beta1.EventSource) *libsveltosv1beta1.EventSource {
+func getEventSourceToDeploy(eventSource *libsveltosv1beta1.EventSource, managedClusterSANamespace string,
+) *libsveltosv1beta1.EventSource {
+
 	toDeploy := &libsveltosv1beta1.EventSource{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: eventSource.Name,
-			Annotations: map[string]string{
-				libsveltosv1beta1.DeployedBySveltosAnnotation: deployedBySveltosTrueValue,
-			},
+			// Copy labels. If admin-label is set, sveltos-agent will impersonate
+			// ServiceAccount representing the tenant admin when fetching resources
+			Labels:      eventSource.Labels,
+			Annotations: getEventSourceAnnotations(managedClusterSANamespace),
 		},
 		Spec: eventSource.Spec,
 	}

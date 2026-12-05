@@ -70,6 +70,7 @@ rules:
   - configurationgroups/status
   - debuggingconfigurations
   - eventsources
+  - rolerequests
   - sveltosclusters/status
   verbs:
   - get
