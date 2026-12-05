@@ -1297,6 +1297,133 @@ status:
 		Expect(currentName).To(Equal(name))
 	})
 
+	It("getClusterProfileName accepts an existing ClusterProfile whose name matches the template name", func() {
+		eventTriggerName := randomString()
+		clusterNamespace := randomString()
+		clusterName := randomString()
+		clusterType := libsveltosv1beta1.ClusterTypeCapi
+
+		eventReport := &libsveltosv1beta1.EventReport{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: randomString(),
+				Labels: map[string]string{
+					libsveltosv1beta1.EventSourceNameLabel: randomString(),
+				},
+			},
+			Spec: libsveltosv1beta1.EventReportSpec{
+				MatchingResources: []corev1.ObjectReference{
+					{Kind: secretKind, APIVersion: corev1.SchemeGroupVersion.String(),
+						Namespace: randomString(), Name: randomString()},
+				},
+			},
+		}
+
+		// The name this format renders to is the name used to look for an already existing ClusterProfile
+		eventTrigger := &v1beta1.EventTrigger{
+			ObjectMeta: metav1.ObjectMeta{Name: eventTriggerName},
+			Spec: v1beta1.EventTriggerSpec{
+				InstantiatedProfileNameFormat: "{{ .Cluster.metadata.namespace }}-{{ .Cluster.metadata.name }}-" + eventTriggerName,
+			},
+		}
+
+		cluster := &clusterv1.Cluster{
+			ObjectMeta: metav1.ObjectMeta{Name: clusterName, Namespace: clusterNamespace},
+		}
+		Expect(addTypeInformationToObject(scheme, cluster)).To(Succeed())
+
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster, eventTrigger, eventReport).Build()
+
+		objects, err := controllers.PrepareCurrentObjectList(ctx, c, clusterNamespace, clusterName, clusterType,
+			eventReport, logger)
+		Expect(err).To(BeNil())
+
+		// Labels as set on the ClusterProfile created by event-manager. A tenant admin adds its own.
+		labels := controllers.GetInstantiatedObjectLabels(clusterNamespace, clusterName, eventTriggerName,
+			eventReport, clusterType)
+		labels = controllers.AppendServiceAccountLabels(&v1beta1.EventTrigger{
+			ObjectMeta: metav1.ObjectMeta{
+				Labels: map[string]string{
+					libsveltosv1beta1.ServiceAccountNamespaceLabel: randomString(),
+					libsveltosv1beta1.ServiceAccountNameLabel:      randomString(),
+				},
+			},
+		}, labels)
+
+		name, err := controllers.GetClusterProfileName(context.TODO(), c, clusterNamespace, clusterName,
+			eventTrigger, objects[0], labels, logger)
+		Expect(err).To(BeNil())
+		Expect(name).To(Equal(fmt.Sprintf("%s-%s-%s", clusterNamespace, clusterName, eventTriggerName)))
+
+		clusterProfile := &configv1beta1.ClusterProfile{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labels},
+		}
+		Expect(c.Create(context.TODO(), clusterProfile)).To(Succeed())
+
+		// The ClusterProfile created by this very EventTrigger exists now: it must be recognized as owned
+		name, err = controllers.GetClusterProfileName(context.TODO(), c, clusterNamespace, clusterName,
+			eventTrigger, objects[0], labels, logger)
+		Expect(err).To(BeNil())
+		Expect(name).To(Equal(clusterProfile.Name))
+	})
+
+	It("getClusterProfileName fails when the existing ClusterProfile with the template name is owned by another EventTrigger", func() {
+		eventTriggerName := randomString()
+		clusterNamespace := randomString()
+		clusterName := randomString()
+		clusterType := libsveltosv1beta1.ClusterTypeCapi
+
+		eventReport := &libsveltosv1beta1.EventReport{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: randomString(),
+				Labels: map[string]string{
+					libsveltosv1beta1.EventSourceNameLabel: randomString(),
+				},
+			},
+			Spec: libsveltosv1beta1.EventReportSpec{
+				MatchingResources: []corev1.ObjectReference{
+					{Kind: secretKind, APIVersion: corev1.SchemeGroupVersion.String(),
+						Namespace: randomString(), Name: randomString()},
+				},
+			},
+		}
+
+		eventTrigger := &v1beta1.EventTrigger{
+			ObjectMeta: metav1.ObjectMeta{Name: eventTriggerName},
+			Spec: v1beta1.EventTriggerSpec{
+				InstantiatedProfileNameFormat: "{{ .Cluster.metadata.namespace }}-{{ .Cluster.metadata.name }}-" + eventTriggerName,
+			},
+		}
+
+		cluster := &clusterv1.Cluster{
+			ObjectMeta: metav1.ObjectMeta{Name: clusterName, Namespace: clusterNamespace},
+		}
+		Expect(addTypeInformationToObject(scheme, cluster)).To(Succeed())
+
+		// Same name as the one the format renders to, but not created by this EventTrigger
+		clusterProfile := &configv1beta1.ClusterProfile{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: fmt.Sprintf("%s-%s-%s", clusterNamespace, clusterName, eventTriggerName),
+				Labels: map[string]string{
+					"eventtrigger.lib.projectsveltos.io/eventtriggername": randomString(),
+				},
+			},
+		}
+
+		c := fake.NewClientBuilder().WithScheme(scheme).
+			WithObjects(cluster, eventTrigger, eventReport, clusterProfile).Build()
+
+		objects, err := controllers.PrepareCurrentObjectList(ctx, c, clusterNamespace, clusterName, clusterType,
+			eventReport, logger)
+		Expect(err).To(BeNil())
+
+		labels := controllers.GetInstantiatedObjectLabels(clusterNamespace, clusterName, eventTriggerName,
+			eventReport, clusterType)
+
+		_, err = controllers.GetClusterProfileName(context.TODO(), c, clusterNamespace, clusterName,
+			eventTrigger, objects[0], labels, logger)
+		Expect(err).ToNot(BeNil())
+	})
+
 	It("instantiateReferencedPolicies instantiates referenced configMap/secret", func() {
 		eventTriggerName := randomString()
 

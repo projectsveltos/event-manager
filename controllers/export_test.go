@@ -86,6 +86,7 @@ var (
 
 	GetInstantiatedObjectLabels = getInstantiatedObjectLabels
 	GetClusterProfileName       = getClusterProfileName
+	AppendServiceAccountLabels  = appendServiceAccountLabels
 
 	InstantiateReferencedPolicyRefs = instantiateReferencedPolicyRefs
 	InstantiateDataSection          = instantiateDataSection
