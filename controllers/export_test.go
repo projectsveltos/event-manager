@@ -65,11 +65,14 @@ type (
 )
 
 var (
-	EventTriggerHash                = eventTriggerHash
-	RemoveStaleEventSources         = removeStaleEventSources
-	RemoveStaleEventReports         = removeStaleEventReports
-	DeployEventSource               = deployEventSource
-	AppendCloudEventClusterProfiles = appendCloudEventClusterProfiles
+	EventTriggerHash        = eventTriggerHash
+	RemoveStaleEventSources = removeStaleEventSources
+	RemoveStaleEventReports = removeStaleEventReports
+	DeployEventSource       = deployEventSource
+	GetEventSourceToDeploy  = getEventSourceToDeploy
+
+	GetManagedClusterServiceAccountNamespace = getManagedClusterServiceAccountNamespace
+	AppendCloudEventClusterProfiles          = appendCloudEventClusterProfiles
 
 	InstantiateOneClusterProfilePerAllResource = instantiateOneClusterProfilePerAllResource
 	InstantiateOneClusterProfilePerResource    = instantiateOneClusterProfilePerResource
