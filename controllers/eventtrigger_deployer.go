@@ -2674,7 +2674,9 @@ func getClusterProfileName(ctx context.Context, c client.Client, clusterNamespac
 	return string(instantiatedName), nil
 }
 
-// validateLabels checks if the ClusterProfile has the exact set of expected labels.
+// validateClusterProfileLabels checks that the ClusterProfile carries the labels identifying this EventTrigger
+// and cluster as its owner. ClusterProfiles created by event-manager carry more labels (EventSource name, cluster
+// type, matching resource, ServiceAccount of the tenant admin, ...): those are not part of the ownership check.
 func validateClusterProfileLabels(clusterProfile *configv1beta1.ClusterProfile,
 	eventTriggerName, clusterNamespace, clusterName, instantiatedName string) error {
 
@@ -2690,13 +2692,6 @@ func validateClusterProfileLabels(clusterProfile *configv1beta1.ClusterProfile,
 			instantiatedName, eventTriggerName)
 	}
 
-	// First, check if the number of labels matches. This is a quick pre-check.
-	if len(currentLabels) != len(expectedLabels) {
-		return fmt.Errorf("ClusterProfile %s has an incorrect number of labels. Expected %d, got %d",
-			instantiatedName, len(expectedLabels), len(currentLabels))
-	}
-
-	// Then, iterate and validate each expected label.
 	for k, v := range expectedLabels {
 		currentV, ok := currentLabels[k]
 		if !ok || currentV != v {
