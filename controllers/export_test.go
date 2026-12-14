@@ -81,8 +81,9 @@ var (
 	InstantiateCloudEventAction = instantiateCloudEventAction
 	PrepareCurrentObjectList    = prepareCurrentObjectList
 
-	InstantiateFromGeneratorsPerResource = instantiateFromGeneratorsPerResource
-	DeleteInstantiatedFromGenerators     = deleteInstantiatedFromGenerators
+	InstantiateFromGeneratorsPerResource    = instantiateFromGeneratorsPerResource
+	InstantiateFromGeneratorsPerAllResource = instantiateFromGeneratorsPerAllResource
+	DeleteInstantiatedFromGenerators        = deleteInstantiatedFromGenerators
 
 	GetInstantiatedObjectLabels = getInstantiatedObjectLabels
 	GetClusterProfileName       = getClusterProfileName
@@ -107,6 +108,11 @@ var (
 	ShouldIgnore                        = shouldIgnore
 	ShouldReprocess                     = shouldReprocess
 	IsEventTriggerMatchingTheCluster    = isEventTriggerMatchingTheCluster
+)
+
+var (
+	ValidateEventTriggerAdmin = validateEventTriggerAdmin
+	GetReferenceClient        = getReferenceClient
 )
 
 var (
