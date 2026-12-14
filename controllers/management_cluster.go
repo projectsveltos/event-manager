@@ -24,12 +24,14 @@ import (
 
 var (
 	managementClusterClient client.Client
+	managementClusterConfig *rest.Config
 	agentInMgmtCluster      bool
 	sveltosNamespace        string
 )
 
 func SetManagementClusterAccess(c client.Client, config *rest.Config) {
 	managementClusterClient = c
+	managementClusterConfig = config
 }
 
 func SetAgentInMgmtCluster(isInMgmtCluster bool) {
@@ -42,6 +44,10 @@ func SetSveltosNamespace(ns string) {
 
 func getManagementClusterClient() client.Client {
 	return managementClusterClient
+}
+
+func getManagementClusterConfig() *rest.Config {
+	return managementClusterConfig
 }
 
 func getAgentInMgmtCluster() bool {

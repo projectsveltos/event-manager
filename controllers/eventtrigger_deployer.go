@@ -489,7 +489,14 @@ func eventTriggerHash(ctx context.Context, c client.Client,
 		fmt.Fprintf(&config, "%s:%s", k, e.Labels[k])
 	}
 
-	resources, err := fetchReferencedResources(ctx, c, e, cluster, logger)
+	// Referenced resources are read with the permissions of the tenant admin (if any) that created the
+	// EventTrigger. Otherwise the hash would change when a resource the tenant cannot read changes.
+	referenceClient, err := getReferenceClient(c, e)
+	if err != nil {
+		return nil, err
+	}
+
+	resources, err := fetchReferencedResources(ctx, referenceClient, e, cluster, logger)
 	if err != nil {
 		return nil, err
 	}
@@ -1534,6 +1541,14 @@ func updateClusterProfiles(ctx context.Context, c client.Client, clusterNamespac
 	// Has matching resources: reset the zero-match counter.
 	resetZeroMatchCount(er, eventTrigger.Name)
 
+	// Referenced ConfigMaps/Secrets/Sources are read as the ServiceAccount of the tenant admin (if any)
+	// that created the EventTrigger. Everything else (stale resources cleanup included) uses c.
+	referenceClient, err := getReferenceClient(c, eventTrigger)
+	if err != nil {
+		logger.V(logs.LogInfo).Error(err, "failed to get client to read referenced resources")
+		return err
+	}
+
 	var clusterProfiles []*configv1beta1.ClusterProfile
 	var fromGenerators []libsveltosv1beta1.PolicyRef
 
@@ -1546,13 +1561,13 @@ func updateClusterProfiles(ctx context.Context, c client.Client, clusterNamespac
 		// Instantiate ConfigMap/Secrets from ConfigMapGenerator/SecretGenerator first: the
 		// ClusterProfile is created/updated only once the resources it may depend on are ready,
 		// so a generator failure does not leave behind a ClusterProfile for this reconcile pass.
-		fromGenerators, err = instantiateFromGeneratorsPerResource(ctx, c, eventTrigger, er, clusterNamespace,
+		fromGenerators, err = instantiateFromGeneratorsPerResource(ctx, referenceClient, eventTrigger, er, clusterNamespace,
 			clusterName, clusterType, logger)
 		if err != nil {
 			logger.V(logs.LogInfo).Error(err, "failed to instantiate from generators")
 			return err
 		}
-		clusterProfiles, err = instantiateOneClusterProfilePerResource(ctx, c, clusterNamespace, clusterName,
+		clusterProfiles, err = instantiateOneClusterProfilePerResource(ctx, referenceClient, clusterNamespace, clusterName,
 			clusterType, eventTrigger, er, logger)
 		if err != nil {
 			logger.V(logs.LogInfo).Error(err,
@@ -1561,13 +1576,13 @@ func updateClusterProfiles(ctx context.Context, c client.Client, clusterNamespac
 		}
 	} else {
 		logger.V(logs.LogDebug).Info("updating one clusterProfile for all resources")
-		fromGenerators, err = instantiateFromGeneratorsPerAllResource(ctx, c, eventTrigger, er, clusterNamespace,
+		fromGenerators, err = instantiateFromGeneratorsPerAllResource(ctx, referenceClient, eventTrigger, er, clusterNamespace,
 			clusterName, clusterType, logger)
 		if err != nil {
 			logger.V(logs.LogInfo).Error(err, "failed to instantiate from generators")
 			return err
 		}
-		clusterProfiles, err = instantiateOneClusterProfilePerAllResource(ctx, c, clusterNamespace, clusterName,
+		clusterProfiles, err = instantiateOneClusterProfilePerAllResource(ctx, referenceClient, clusterNamespace, clusterName,
 			clusterType, eventTrigger, er, logger)
 		if err != nil {
 			logger.V(logs.LogInfo).Error(err,
@@ -2532,6 +2547,12 @@ func instantiateReferencedPolicy(ctx context.Context, e *v1beta1.EventTrigger, r
 		return nil, err
 	}
 
+	err = verifyInstantiatedObjectOwner(ctx, dr, e, instantiatedObject)
+	if err != nil {
+		logger.V(logs.LogInfo).Error(err, "refusing to overwrite resource")
+		return nil, err
+	}
+
 	logger.V(logs.LogDebug).Info(fmt.Sprintf("patch resource %s %s:%s",
 		ref.GetObjectKind().GroupVersionKind().Kind, ref.GetNamespace(), ref.GetName()))
 
@@ -2552,6 +2573,32 @@ func instantiateReferencedPolicy(ctx context.Context, e *v1beta1.EventTrigger, r
 	)
 
 	return &types.NamespacedName{Namespace: getSveltosNamespace(), Name: name}, nil
+}
+
+// verifyInstantiatedObjectOwner returns an error if a resource with the name and namespace of instantiated
+// already exists and was not created by eventTrigger. The name comes from the EventTrigger (nameFormat) and
+// the resource is applied forcing conflicts: without this check an EventTrigger could replace the content
+// of any ConfigMap/Secret in the Sveltos namespace, including the ones instantiated for another EventTrigger
+// (which a ClusterProfile then deploys).
+func verifyInstantiatedObjectOwner(ctx context.Context, dr dynamic.ResourceInterface, eventTrigger *v1beta1.EventTrigger,
+	instantiated client.Object) error {
+
+	existing, err := dr.Get(ctx, instantiated.GetName(), metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return err
+	}
+
+	if existing.GetLabels()[eventTriggerNameLabel] != eventTrigger.Name {
+		return fmt.Errorf("%s %s/%s already exists and was not instantiated by EventTrigger %s. "+
+			"Change the name format (or the referenced resource name) so it does not clash",
+			instantiated.GetObjectKind().GroupVersionKind().Kind, instantiated.GetNamespace(),
+			instantiated.GetName(), eventTrigger.Name)
+	}
+
+	return nil
 }
 
 func generateConfigMap(ref client.Object, name string, labels, content map[string]string) client.Object {
