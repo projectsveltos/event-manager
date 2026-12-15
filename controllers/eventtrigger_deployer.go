@@ -2271,7 +2271,11 @@ func instantiateValuesFrom(ctx context.Context, c client.Client, e *v1beta1.Even
 			// reference this one
 			info = &types.NamespacedName{Namespace: resource.GetNamespace(), Name: resource.GetName()}
 		} else {
-			name, err := getResourceName(ctx, c, resource, labels)
+			instantiatedNamespace, err := getInstantiatedResourceNamespace(e, templateName, data, logger)
+			if err != nil {
+				return err
+			}
+			name, err := getResourceName(ctx, c, resource, instantiatedNamespace, labels)
 			if err != nil {
 				logger.V(logs.LogInfo).Error(err, fmt.Sprintf("failed to get %s name", resource.GetObjectKind()))
 				return err
@@ -2280,7 +2284,8 @@ func instantiateValuesFrom(ctx context.Context, c client.Client, e *v1beta1.Even
 			// information from the resources in the managed cluster that generated the event.
 			// Generate then a new ConfigMap/Secret. The autocreated ClusterProfile will reference
 			// this new resource.
-			info, err = instantiateReferencedPolicy(ctx, e, resource, templateName, name, data, labels, logger)
+			info, err = instantiateReferencedPolicy(ctx, e, resource, templateName, name, instantiatedNamespace, data, labels,
+				logger)
 			if err != nil {
 				msg := fmt.Sprintf("failed to instantiate content for ValuesFrom: %s/%s",
 					resource.GetNamespace(), resource.GetName())
@@ -2479,7 +2484,11 @@ func instantiateResources(ctx context.Context, c client.Client, e *v1beta1.Event
 			// reference this one
 			info = &types.NamespacedName{Namespace: ref.GetNamespace(), Name: ref.GetName()}
 		} else {
-			name, err := getResourceName(ctx, c, ref, labels)
+			instantiatedNamespace, err := getInstantiatedResourceNamespace(e, templateName, objects, logger)
+			if err != nil {
+				return nil, err
+			}
+			name, err := getResourceName(ctx, c, ref, instantiatedNamespace, labels)
 			if err != nil {
 				logger.V(logs.LogInfo).Error(err, fmt.Sprintf("failed to get %s name", ref.GetObjectKind()))
 				return nil, err
@@ -2488,7 +2497,8 @@ func instantiateResources(ctx context.Context, c client.Client, e *v1beta1.Event
 			// information from the resources in the managed cluster that generated the event.
 			// Generate then a new ConfigMap/Secret. The autocreated ClusterProfile will reference
 			// this new resource.
-			info, err = instantiateReferencedPolicy(ctx, e, ref, templateName, name, objects, labels, logger)
+			info, err = instantiateReferencedPolicy(ctx, e, ref, templateName, name, instantiatedNamespace, objects, labels,
+				logger)
 			if err != nil {
 				return nil, err
 			}
@@ -2503,9 +2513,19 @@ func instantiateResources(ctx context.Context, c client.Client, e *v1beta1.Event
 	return result, nil
 }
 
+// instantiateReferencedPolicy creates, in the management cluster, a ConfigMap/Secret named name from ref.
+// The resource is created in namespace. When namespace is empty, it is created in the Sveltos namespace.
+// The returned NamespacedName is the one of the created resource.
 func instantiateReferencedPolicy(ctx context.Context, e *v1beta1.EventTrigger, ref client.Object,
-	templateName, name string, objects any, labels map[string]string, logger logr.Logger,
+	templateName, name, namespace string, objects any, labels map[string]string, logger logr.Logger,
 ) (*types.NamespacedName, error) {
+
+	// A tenant EventTrigger creates the resource as the tenant ServiceAccount only when it chooses the namespace.
+	// Otherwise the resource is created in the Sveltos namespace with the event-manager own permissions.
+	asTenant := namespace != ""
+	if namespace == "" {
+		namespace = getSveltosNamespace()
+	}
 
 	l := logger.WithValues("referencedResource",
 		fmt.Sprintf("%s:%s/%s", ref.GetObjectKind(), ref.GetNamespace(), ref.GetName()))
@@ -2534,13 +2554,18 @@ func instantiateReferencedPolicy(ctx context.Context, e *v1beta1.EventTrigger, r
 
 	var instantiatedObject client.Object
 	if ref.GetObjectKind().GroupVersionKind().Kind == string(libsveltosv1beta1.ConfigMapReferencedResourceKind) {
-		instantiatedObject = generateConfigMap(ref, name, tmpLabels, content)
+		instantiatedObject = generateConfigMap(ref, name, namespace, tmpLabels, content)
 	} else {
-		instantiatedObject = generateSecret(ref, name, tmpLabels, content)
+		instantiatedObject = generateSecret(ref, name, namespace, tmpLabels, content)
 	}
 	addTypeInformationToObject(mgmtClusterSchema, instantiatedObject)
 
-	dr, err := k8s_utils.GetDynamicResourceInterface(mgmtClusterConfig,
+	config, err := getInstantiationConfig(e, asTenant)
+	if err != nil {
+		return nil, err
+	}
+
+	dr, err := k8s_utils.GetDynamicResourceInterface(config,
 		instantiatedObject.GetObjectKind().GroupVersionKind(), instantiatedObject.GetNamespace())
 	if err != nil {
 		logger.V(logs.LogInfo).Error(err, "failed to get dynamic client")
@@ -2572,7 +2597,7 @@ func instantiateReferencedPolicy(ctx context.Context, e *v1beta1.EventTrigger, r
 		&corev1.ObjectReference{Kind: v1beta1.EventTriggerKind, Name: e.GetName(), APIVersion: v1beta1.GroupVersion.String()},
 	)
 
-	return &types.NamespacedName{Namespace: getSveltosNamespace(), Name: name}, nil
+	return &types.NamespacedName{Namespace: namespace, Name: name}, nil
 }
 
 // verifyInstantiatedObjectOwner returns an error if a resource with the name and namespace of instantiated
@@ -2601,11 +2626,11 @@ func verifyInstantiatedObjectOwner(ctx context.Context, dr dynamic.ResourceInter
 	return nil
 }
 
-func generateConfigMap(ref client.Object, name string, labels, content map[string]string) client.Object {
+func generateConfigMap(ref client.Object, name, namespace string, labels, content map[string]string) client.Object {
 	return &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        name,
-			Namespace:   getSveltosNamespace(),
+			Namespace:   namespace,
 			Labels:      labels,
 			Annotations: ref.GetAnnotations(), //  libsveltosv1beta1.PolicyTemplateAnnotation might be set
 		},
@@ -2613,7 +2638,7 @@ func generateConfigMap(ref client.Object, name string, labels, content map[strin
 	}
 }
 
-func generateSecret(ref client.Object, name string, labels, content map[string]string) client.Object {
+func generateSecret(ref client.Object, name, namespace string, labels, content map[string]string) client.Object {
 	data := make(map[string][]byte)
 	for key, value := range content {
 		data[key] = []byte(value)
@@ -2622,7 +2647,7 @@ func generateSecret(ref client.Object, name string, labels, content map[string]s
 	return &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        name,
-			Namespace:   getSveltosNamespace(),
+			Namespace:   namespace,
 			Labels:      labels,
 			Annotations: ref.GetAnnotations(), //  libsveltosv1beta1.PolicyTemplateAnnotation might be set
 		},
@@ -2750,8 +2775,35 @@ func validateClusterProfileLabels(clusterProfile *configv1beta1.ClusterProfile,
 	return nil
 }
 
-func getResourceName(ctx context.Context, c client.Client, ref client.Object,
+// getInstantiatedResourceNamespace returns the namespace where the ConfigMaps/Secrets instantiated by the
+// EventTrigger are created: spec.instantiatedResourceNamespace instantiated as a template. It returns an empty
+// string when the EventTrigger does not set it, or when it instantiates to an empty string: the Sveltos namespace
+// is then used.
+func getInstantiatedResourceNamespace(e *v1beta1.EventTrigger, templateName string, data any, logger logr.Logger,
+) (string, error) {
+
+	if e.Spec.InstantiatedResourceNamespace == "" {
+		return "", nil
+	}
+
+	namespace, err := instantiateSection(templateName, []byte(e.Spec.InstantiatedResourceNamespace), data,
+		funcmap.HasTextTemplateAnnotation(e.Annotations), logger)
+	if err != nil {
+		logger.V(logs.LogInfo).Error(err, "failed to instantiate InstantiatedResourceNamespace")
+		return "", err
+	}
+
+	return strings.TrimSpace(string(namespace)), nil
+}
+
+// getResourceName returns the name of the ConfigMap/Secret instantiated from ref, in namespace (the Sveltos
+// namespace when empty).
+func getResourceName(ctx context.Context, c client.Client, ref client.Object, namespace string,
 	labels map[string]string) (name string, err error) {
+
+	if namespace == "" {
+		namespace = getSveltosNamespace()
+	}
 
 	// Always append the labels identifying the referenced resource
 	labels[referencedResourceNamespaceLabel] = ref.GetNamespace()
@@ -2759,9 +2811,9 @@ func getResourceName(ctx context.Context, c client.Client, ref client.Object,
 
 	switch ref.(type) {
 	case *corev1.ConfigMap:
-		name, err = getConfigMapName(ctx, c, labels)
+		name, err = getConfigMapName(ctx, c, namespace, labels)
 	case *corev1.Secret:
-		name, err = getSecretName(ctx, c, labels)
+		name, err = getSecretName(ctx, c, namespace, labels)
 	default:
 		panic(1)
 	}
@@ -2770,12 +2822,12 @@ func getResourceName(ctx context.Context, c client.Client, ref client.Object,
 
 // getConfigMapName returns the name for a given ConfigMap given the labels such ConfigMap
 // should have. And an error if any occurs.
-func getConfigMapName(ctx context.Context, c client.Client, labels map[string]string,
+func getConfigMapName(ctx context.Context, c client.Client, namespace string, labels map[string]string,
 ) (name string, err error) {
 
 	listOptions := []client.ListOption{
 		client.MatchingLabels(labels),
-		client.InNamespace(getSveltosNamespace()), // all instantianted ConfigMaps are in this namespace
+		client.InNamespace(namespace),
 	}
 
 	configMapList := &corev1.ConfigMapList{}
@@ -2794,12 +2846,12 @@ func getConfigMapName(ctx context.Context, c client.Client, labels map[string]st
 
 // getSecretName returns the name for a given Secret given the labels such Secret
 // should have. And an error if any occurs.
-func getSecretName(ctx context.Context, c client.Client, labels map[string]string,
+func getSecretName(ctx context.Context, c client.Client, namespace string, labels map[string]string,
 ) (name string, err error) {
 
 	listOptions := []client.ListOption{
 		client.MatchingLabels(labels),
-		client.InNamespace(getSveltosNamespace()), // all instantianted Secrets are in this namespace
+		client.InNamespace(namespace),
 	}
 
 	secretList := &corev1.SecretList{}
@@ -3049,8 +3101,8 @@ func removeConfigMaps(ctx context.Context, c client.Client, clusterNamespace, cl
 		nil, clusterType)
 
 	listOptions := []client.ListOption{
+		// Instantiated resources are in the Sveltos namespace, or in the namespace a generator asks for
 		client.MatchingLabels(labels),
-		client.InNamespace(getSveltosNamespace()),
 	}
 
 	configMaps := &corev1.ConfigMapList{}
@@ -3096,8 +3148,8 @@ func removeSecrets(ctx context.Context, c client.Client, clusterNamespace, clust
 		nil, clusterType)
 
 	listOptions := []client.ListOption{
+		// Instantiated resources are in the Sveltos namespace, or in the namespace a generator asks for
 		client.MatchingLabels(labels),
-		client.InNamespace(getSveltosNamespace()),
 	}
 
 	secrets := &corev1.SecretList{}
@@ -3565,7 +3617,13 @@ func instantiateResourceFromGenerator(ctx context.Context, c client.Client, gene
 		return nil, err
 	}
 
-	info, err := instantiateReferencedPolicy(ctx, e, referencedResource, templateName, string(instantiatedName), data, labels, logger)
+	instantiatedNamespace, err := getInstantiatedResourceNamespace(e, templateName, data, logger)
+	if err != nil {
+		return nil, err
+	}
+
+	info, err := instantiateReferencedPolicy(ctx, e, referencedResource, templateName, string(instantiatedName),
+		instantiatedNamespace, data, labels, logger)
 	if err != nil {
 		return nil, err
 	}
@@ -3713,8 +3771,8 @@ func deleteInstantiatedFromGenerators(ctx context.Context, c client.Client, clus
 		getCESubject(cloudEvent))
 
 	listOptions := []client.ListOption{
+		// Instantiated resources are in the Sveltos namespace, or in the namespace a generator asks for
 		client.MatchingLabels(labels),
-		client.InNamespace(getSveltosNamespace()),
 	}
 
 	configMaps := &corev1.ConfigMapList{}

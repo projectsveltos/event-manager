@@ -18,6 +18,7 @@ package controllers_test
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -32,6 +33,7 @@ import (
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	configv1beta1 "github.com/projectsveltos/addon-controller/api/v1beta1"
 	"github.com/projectsveltos/event-manager/api/v1beta1"
 	"github.com/projectsveltos/event-manager/controllers"
 	libsveltosv1beta1 "github.com/projectsveltos/libsveltos/api/v1beta1"
@@ -39,6 +41,12 @@ import (
 
 const (
 	sourceDataKey = "key"
+
+	configMapsResource = "configmaps"
+	roleKind           = "Role"
+	getVerb            = "get"
+	createVerb         = "create"
+	patchVerb          = "patch"
 )
 
 // ConfigMaps/Secrets referenced by an EventTrigger created by a tenant admin are read as the tenant admin
@@ -201,14 +209,14 @@ var _ = Describe("EventTrigger referenced resources", func() {
 		role := &rbacv1.Role{
 			ObjectMeta: metav1.ObjectMeta{Namespace: sourceNamespace, Name: randomString()},
 			Rules: []rbacv1.PolicyRule{
-				{APIGroups: []string{""}, Resources: []string{"configmaps"}, Verbs: []string{"get"},
+				{APIGroups: []string{""}, Resources: []string{configMapsResource}, Verbs: []string{getVerb},
 					ResourceNames: []string{source.Name}},
 			},
 		}
 		Expect(testEnv.Create(context.TODO(), role)).To(Succeed())
 		roleBinding := &rbacv1.RoleBinding{
 			ObjectMeta: metav1.ObjectMeta{Namespace: sourceNamespace, Name: randomString()},
-			RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: role.Name},
+			RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: roleKind, Name: role.Name},
 			Subjects: []rbacv1.Subject{
 				{Kind: rbacv1.ServiceAccountKind, Namespace: tenantNamespace, Name: tenantName},
 			},
@@ -228,9 +236,11 @@ var _ = Describe("EventTrigger referenced resources", func() {
 		Expect(instantiated[0].Namespace).To(Equal(sveltosNamespace))
 		Expect(instantiated[0].Name).To(Equal(copyName))
 
+		// The copy is read from the cache, which can be behind
 		copied := &corev1.ConfigMap{}
-		Expect(testEnv.Get(context.TODO(),
-			types.NamespacedName{Namespace: sveltosNamespace, Name: copyName}, copied)).To(Succeed())
+		Eventually(func() error {
+			return testEnv.Get(context.TODO(), types.NamespacedName{Namespace: sveltosNamespace, Name: copyName}, copied)
+		}, 10*time.Second, 200*time.Millisecond).Should(Succeed())
 		Expect(copied.Data).To(Equal(source.Data))
 	})
 
@@ -290,6 +300,249 @@ var _ = Describe("EventTrigger referenced resources", func() {
 		currentConfigMap := &corev1.ConfigMap{}
 		Expect(testEnv.Get(context.TODO(),
 			types.NamespacedName{Namespace: sveltosNamespace, Name: existing.Name}, currentConfigMap)).To(Succeed())
+		Expect(currentConfigMap.Data).To(Equal(existing.Data))
+	})
+
+	createNamespace := func() string {
+		ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: randomString()}}
+		Expect(testEnv.Create(context.TODO(), ns)).To(Succeed())
+		Expect(waitForObject(context.TODO(), testEnv.Client, ns)).To(Succeed())
+		return ns.Name
+	}
+
+	// allowTenant grants the ServiceAccount, in namespace, what rule says
+	allowTenant := func(namespace, tenantNamespace, tenantName string, rule rbacv1.PolicyRule) {
+		role := &rbacv1.Role{
+			ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: randomString()},
+			Rules:      []rbacv1.PolicyRule{rule},
+		}
+		Expect(testEnv.Create(context.TODO(), role)).To(Succeed())
+		roleBinding := &rbacv1.RoleBinding{
+			ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: randomString()},
+			RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: roleKind, Name: role.Name},
+			Subjects: []rbacv1.Subject{
+				{Kind: rbacv1.ServiceAccountKind, Namespace: tenantNamespace, Name: tenantName},
+			},
+		}
+		Expect(testEnv.Create(context.TODO(), roleBinding)).To(Succeed())
+	}
+
+	// listInstantiated returns the ConfigMaps in namespace instantiated for the EventTrigger
+	listInstantiated := func(namespace string, eventTrigger *v1beta1.EventTrigger) []corev1.ConfigMap {
+		configMapList := &corev1.ConfigMapList{}
+		Expect(testEnv.List(context.TODO(), configMapList,
+			client.InNamespace(namespace),
+			client.MatchingLabels(controllers.GetInstantiatedObjectLabels(clusterNamespace, clusterName,
+				eventTrigger.Name, nil, libsveltosv1beta1.ClusterTypeCapi)))).To(Succeed())
+		return configMapList.Items
+	}
+
+	It("a platform admin EventTrigger creates the instantiated ConfigMap in the namespace the generator asks for", func() {
+		source := createSourceConfigMap()
+		targetNamespace := createNamespace()
+		copyName := randomString()
+
+		eventTrigger := getEventTrigger(source, copyName, nil)
+		eventTrigger.Spec.InstantiatedResourceNamespace = targetNamespace
+
+		instantiated, err := instantiate(eventTrigger)
+		Expect(err).To(BeNil())
+		Expect(len(instantiated)).To(Equal(1))
+		Expect(instantiated[0].Namespace).To(Equal(targetNamespace))
+		Expect(instantiated[0].Name).To(Equal(copyName))
+
+		// The copy is read from the cache, which can be behind
+		copied := &corev1.ConfigMap{}
+		Eventually(func() error {
+			return testEnv.Get(context.TODO(), types.NamespacedName{Namespace: targetNamespace, Name: copyName}, copied)
+		}, 10*time.Second, 200*time.Millisecond).Should(Succeed())
+		Expect(copied.Data).To(Equal(source.Data))
+
+		err = testEnv.Get(context.TODO(), types.NamespacedName{Namespace: sveltosNamespace, Name: copyName},
+			&corev1.ConfigMap{})
+		Expect(apierrors.IsNotFound(err)).To(BeTrue())
+
+		// When the instantiated ConfigMap is not in the list of the ones to keep, it is removed from the namespace
+		// it was created in
+		Eventually(func() int {
+			return len(listInstantiated(targetNamespace, eventTrigger))
+		}, 10*time.Second, 200*time.Millisecond).Should(Equal(1))
+
+		Expect(controllers.RemoveConfigMaps(context.TODO(), testEnv.Client, clusterNamespace, clusterName,
+			libsveltosv1beta1.ClusterTypeCapi, eventTrigger, eventReport,
+			map[libsveltosv1beta1.PolicyRef]bool{}, logger)).To(Succeed())
+
+		Eventually(func() int {
+			return len(listInstantiated(targetNamespace, eventTrigger))
+		}, 10*time.Second, 200*time.Millisecond).Should(Equal(0))
+	})
+
+	It("the namespace of the instantiated ConfigMap can be a template using the cluster", func() {
+		source := createSourceConfigMap()
+		copyName := randomString()
+
+		eventTrigger := getEventTrigger(source, copyName, nil)
+		eventTrigger.Spec.InstantiatedResourceNamespace = "{{ .Cluster.metadata.namespace }}"
+
+		instantiated, err := instantiate(eventTrigger)
+		Expect(err).To(BeNil())
+		Expect(len(instantiated)).To(Equal(1))
+		Expect(instantiated[0].Namespace).To(Equal(clusterNamespace))
+		Expect(instantiated[0].Name).To(Equal(copyName))
+
+		Eventually(func() error {
+			return testEnv.Get(context.TODO(), types.NamespacedName{Namespace: clusterNamespace, Name: copyName},
+				&corev1.ConfigMap{})
+		}, 10*time.Second, 200*time.Millisecond).Should(Succeed())
+	})
+
+	It("a ConfigMap referenced in policyRefs as a template is instantiated in the namespace the EventTrigger asks for",
+		func() {
+			targetNamespace := createNamespace()
+
+			template := &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace:   sourceNamespace,
+					Name:        randomString(),
+					Annotations: map[string]string{v1beta1.InstantiateAnnotation: "ok"},
+				},
+				Data: map[string]string{sourceDataKey: randomString()},
+			}
+			Expect(testEnv.Create(context.TODO(), template)).To(Succeed())
+			Expect(waitForObject(context.TODO(), testEnv.Client, template)).To(Succeed())
+
+			eventTrigger := &v1beta1.EventTrigger{
+				ObjectMeta: metav1.ObjectMeta{Name: randomString()},
+				Spec: v1beta1.EventTriggerSpec{
+					EventSourceName:               randomString(),
+					InstantiatedResourceNamespace: targetNamespace,
+					PolicyRefs: []configv1beta1.PolicyRef{
+						{
+							Kind:      string(libsveltosv1beta1.ConfigMapReferencedResourceKind),
+							Namespace: template.Namespace,
+							Name:      template.Name,
+						},
+					},
+				},
+			}
+
+			clusterRef := &corev1.ObjectReference{
+				Namespace: clusterNamespace, Name: clusterName,
+				Kind: "Cluster", APIVersion: clusterv1.GroupVersion.String(),
+			}
+			labels := controllers.GetInstantiatedObjectLabels(clusterNamespace, clusterName, eventTrigger.Name,
+				eventReport, libsveltosv1beta1.ClusterTypeCapi)
+
+			localSet, remoteSet, err := controllers.InstantiateReferencedPolicyRefs(context.TODO(), testEnv.Client,
+				eventTrigger, randomString(), eventTrigger, clusterRef, &controllers.CurrentObject{}, labels, logger)
+			Expect(err).To(BeNil())
+
+			// Depending on the deployment type, the reference is in the local or in the remote set
+			instantiated := append(localSet, remoteSet...)
+			Expect(len(instantiated)).To(Equal(1))
+
+			// The ClusterProfile references the copy where it was created, not the Sveltos namespace
+			Expect(instantiated[0].Namespace).To(Equal(targetNamespace))
+			Expect(instantiated[0].Name).To(HavePrefix("sveltos-"))
+
+			Eventually(func() error {
+				return testEnv.Get(context.TODO(),
+					types.NamespacedName{Namespace: targetNamespace, Name: instantiated[0].Name}, &corev1.ConfigMap{})
+			}, 10*time.Second, 200*time.Millisecond).Should(Succeed())
+		})
+
+	It("a tenant admin EventTrigger creates the instantiated ConfigMap, in the namespace the generator asks for, "+
+		"as its ServiceAccount", func() {
+
+		source := createSourceConfigMap()
+		targetNamespace := createNamespace()
+		tenantNamespace := randomString()
+		tenantName := randomString()
+		copyName := randomString()
+
+		eventTrigger := getEventTrigger(source, copyName, map[string]string{
+			libsveltosv1beta1.ServiceAccountNamespaceLabel: tenantNamespace,
+			libsveltosv1beta1.ServiceAccountNameLabel:      tenantName,
+		})
+		eventTrigger.Spec.InstantiatedResourceNamespace = targetNamespace
+
+		// The ServiceAccount can read the ConfigMap of the generator, and nothing else
+		allowTenant(sourceNamespace, tenantNamespace, tenantName, rbacv1.PolicyRule{
+			APIGroups: []string{""}, Resources: []string{configMapsResource}, Verbs: []string{getVerb},
+			ResourceNames: []string{source.Name},
+		})
+
+		// event-manager has the permission to create in the target namespace, the ServiceAccount does not
+		Eventually(func() error {
+			_, err := instantiate(eventTrigger)
+			return err
+		}, 30*time.Second, time.Second).Should(MatchError(ContainSubstring(
+			fmt.Sprintf("in the namespace %q", targetNamespace))))
+		Expect(listInstantiated(targetNamespace, eventTrigger)).To(BeEmpty())
+
+		// The ServiceAccount can create there only if the namespace is chosen by the generator: nothing is created
+		// in the Sveltos namespace even if the ServiceAccount is given no permission in that namespace
+		allowTenant(targetNamespace, tenantNamespace, tenantName, rbacv1.PolicyRule{
+			APIGroups: []string{""}, Resources: []string{configMapsResource}, Verbs: []string{getVerb, createVerb, patchVerb},
+		})
+
+		var instantiated []libsveltosv1beta1.PolicyRef
+		Eventually(func() error {
+			var err error
+			instantiated, err = instantiate(eventTrigger)
+			return err
+		}, 30*time.Second, time.Second).Should(Succeed())
+
+		Expect(len(instantiated)).To(Equal(1))
+		Expect(instantiated[0].Kind).To(Equal(string(libsveltosv1beta1.ConfigMapReferencedResourceKind)))
+		Expect(instantiated[0].Namespace).To(Equal(targetNamespace))
+		Expect(instantiated[0].Name).To(Equal(copyName))
+
+		// The copy is read from the cache, which can be behind
+		copied := &corev1.ConfigMap{}
+		Eventually(func() error {
+			return testEnv.Get(context.TODO(), types.NamespacedName{Namespace: targetNamespace, Name: copyName}, copied)
+		}, 10*time.Second, 200*time.Millisecond).Should(Succeed())
+		Expect(copied.Data).To(Equal(source.Data))
+	})
+
+	It("a tenant admin EventTrigger cannot replace, in the namespace the generator asks for, a ConfigMap it did not "+
+		"create", func() {
+
+		source := createSourceConfigMap()
+		targetNamespace := createNamespace()
+		tenantNamespace := randomString()
+		tenantName := randomString()
+
+		existing := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Namespace: targetNamespace, Name: randomString()},
+			Data:       map[string]string{sourceDataKey: randomString()},
+		}
+		Expect(testEnv.Create(context.TODO(), existing)).To(Succeed())
+		Expect(waitForObject(context.TODO(), testEnv.Client, existing)).To(Succeed())
+
+		allowTenant(sourceNamespace, tenantNamespace, tenantName, rbacv1.PolicyRule{
+			APIGroups: []string{""}, Resources: []string{configMapsResource}, Verbs: []string{getVerb},
+			ResourceNames: []string{source.Name},
+		})
+		allowTenant(targetNamespace, tenantNamespace, tenantName, rbacv1.PolicyRule{
+			APIGroups: []string{""}, Resources: []string{configMapsResource}, Verbs: []string{getVerb, createVerb, patchVerb},
+		})
+
+		eventTrigger := getEventTrigger(source, existing.Name, map[string]string{
+			libsveltosv1beta1.ServiceAccountNamespaceLabel: tenantNamespace,
+			libsveltosv1beta1.ServiceAccountNameLabel:      tenantName,
+		})
+		eventTrigger.Spec.InstantiatedResourceNamespace = targetNamespace
+
+		Consistently(func() error {
+			_, err := instantiate(eventTrigger)
+			return err
+		}, 5*time.Second, time.Second).ShouldNot(Succeed())
+
+		currentConfigMap := &corev1.ConfigMap{}
+		Expect(testEnv.Get(context.TODO(),
+			types.NamespacedName{Namespace: targetNamespace, Name: existing.Name}, currentConfigMap)).To(Succeed())
 		Expect(currentConfigMap.Data).To(Equal(existing.Data))
 	})
 })

@@ -38,8 +38,12 @@ const (
 	tenantDataKey  = "key"
 	consistentTime = "30s"
 	getVerb        = "get"
+	createVerb     = "create"
+	patchVerb      = "patch"
 	roleKind       = "Role"
 	secretKind     = "Secret"
+
+	configMapsResource = "configmaps"
 )
 
 // A tenant admin EventTrigger is one with the ServiceAccount labels set. The ConfigMaps it references in the
@@ -70,7 +74,7 @@ var _ = Describe("Tenant EventTrigger generators", func() {
 		role := &rbacv1.Role{
 			ObjectMeta: metav1.ObjectMeta{Namespace: configMap.Namespace, Name: randomString()},
 			Rules: []rbacv1.PolicyRule{
-				{APIGroups: []string{""}, Resources: []string{"configmaps"}, Verbs: []string{getVerb},
+				{APIGroups: []string{""}, Resources: []string{configMapsResource}, Verbs: []string{getVerb},
 					ResourceNames: []string{configMap.Name}},
 			},
 		}
@@ -166,10 +170,19 @@ var _ = Describe("Tenant EventTrigger generators", func() {
 		}, timeout, pollingInterval).Should(BeTrue())
 	}
 
-	getInstantiatedConfigMap := func(name string) (*corev1.ConfigMap, error) {
+	configMapExists := func(namespace, name string) bool {
+		err := k8sClient.Get(context.TODO(), types.NamespacedName{Namespace: namespace, Name: name}, &corev1.ConfigMap{})
+		return err == nil
+	}
+
+	// getConfigMapData returns the data of the ConfigMap, an error if it does not exist
+	getConfigMapData := func(namespace, name string) (map[string]string, error) {
 		configMap := &corev1.ConfigMap{}
-		err := k8sClient.Get(context.TODO(), types.NamespacedName{Namespace: sveltosNamespace, Name: name}, configMap)
-		return configMap, err
+		err := k8sClient.Get(context.TODO(), types.NamespacedName{Namespace: namespace, Name: name}, configMap)
+		if err != nil {
+			return nil, err
+		}
+		return configMap.Data, nil
 	}
 
 	countClusterProfiles := func(eventTriggerName string) int {
@@ -222,8 +235,7 @@ var _ = Describe("Tenant EventTrigger generators", func() {
 		Byf("Verifying nothing is generated while the ServiceAccount cannot read ConfigMap %s/%s",
 			otherTenantConfigMap.Namespace, otherTenantConfigMap.Name)
 		Consistently(func() bool {
-			_, err := getInstantiatedConfigMap(copyName)
-			return err != nil && countClusterProfiles(eventTrigger.Name) == 0
+			return !configMapExists(sveltosNamespace, copyName) && countClusterProfiles(eventTrigger.Name) == 0
 		}, consistentTime, pollingInterval).Should(BeTrue())
 
 		Byf("Allowing ServiceAccount %s/%s to read ConfigMap %s/%s", tenantNamespace, tenantName,
@@ -232,11 +244,11 @@ var _ = Describe("Tenant EventTrigger generators", func() {
 
 		Byf("Verifying the ConfigMap is copied in namespace %s and a ClusterProfile is created", sveltosNamespace)
 		Eventually(func() bool {
-			copied, err := getInstantiatedConfigMap(copyName)
+			data, err := getConfigMapData(sveltosNamespace, copyName)
 			if err != nil {
 				return false
 			}
-			return copied.Data[tenantDataKey] == otherTenantConfigMap.Data[tenantDataKey] &&
+			return data[tenantDataKey] == otherTenantConfigMap.Data[tenantDataKey] &&
 				countClusterProfiles(eventTrigger.Name) == 1
 		}, timeout, pollingInterval).Should(BeTrue())
 
@@ -267,11 +279,11 @@ var _ = Describe("Tenant EventTrigger generators", func() {
 
 		Byf("Verifying the platform admin EventTrigger generates ConfigMap %s/%s", sveltosNamespace, sharedName)
 		Eventually(func() bool {
-			copied, err := getInstantiatedConfigMap(sharedName)
+			data, err := getConfigMapData(sveltosNamespace, sharedName)
 			if err != nil {
 				return false
 			}
-			return copied.Data[tenantDataKey] == platformConfigMap.Data[tenantDataKey] &&
+			return data[tenantDataKey] == platformConfigMap.Data[tenantDataKey] &&
 				countClusterProfiles(platformEventTrigger.Name) == 1
 		}, timeout, pollingInterval).Should(BeTrue())
 
@@ -289,11 +301,11 @@ var _ = Describe("Tenant EventTrigger generators", func() {
 
 		Byf("Verifying ConfigMap %s/%s is not replaced", sveltosNamespace, sharedName)
 		Consistently(func() bool {
-			copied, err := getInstantiatedConfigMap(sharedName)
+			data, err := getConfigMapData(sveltosNamespace, sharedName)
 			if err != nil {
 				return false
 			}
-			return copied.Data[tenantDataKey] == platformConfigMap.Data[tenantDataKey] &&
+			return data[tenantDataKey] == platformConfigMap.Data[tenantDataKey] &&
 				countClusterProfiles(tenantEventTrigger.Name) == 0
 		}, consistentTime, pollingInterval).Should(BeTrue())
 
@@ -302,4 +314,135 @@ var _ = Describe("Tenant EventTrigger generators", func() {
 		deleteEventTrigger(platformEventTrigger)
 		deleteEventSource(platformEventSource)
 	})
+
+	// createNamespace creates a namespace in the management cluster
+	createNamespace := func() string {
+		ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: randomString()}}
+		Byf("Creating namespace %s", ns.Name)
+		Expect(k8sClient.Create(context.TODO(), ns)).To(Succeed())
+		return ns.Name
+	}
+
+	// allowCreatingConfigMaps lets the tenant ServiceAccount create ConfigMaps in the namespace: what event-manager
+	// does as the ServiceAccount for an EventTrigger asking for the instantiated ConfigMaps to be created there
+	allowCreatingConfigMaps := func(namespace, tenantNamespace, tenantName string) {
+		role := &rbacv1.Role{
+			ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: randomString()},
+			Rules: []rbacv1.PolicyRule{
+				{APIGroups: []string{""}, Resources: []string{configMapsResource}, Verbs: []string{getVerb, createVerb, patchVerb}},
+			},
+		}
+		Byf("Allowing ServiceAccount %s/%s to create ConfigMaps in namespace %s", tenantNamespace, tenantName, namespace)
+		Expect(k8sClient.Create(context.TODO(), role)).To(Succeed())
+
+		roleBinding := &rbacv1.RoleBinding{
+			ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: randomString()},
+			RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: roleKind, Name: role.Name},
+			Subjects: []rbacv1.Subject{
+				{Kind: rbacv1.ServiceAccountKind, Namespace: tenantNamespace, Name: tenantName},
+			},
+		}
+		Expect(k8sClient.Create(context.TODO(), roleBinding)).To(Succeed())
+	}
+
+	// A platform admin EventTrigger asks for the ConfigMap generated to be created in a namespace of its choice:
+	// event-manager creates it there, with its own permissions.
+	It("Creates the ConfigMap generated for a platform admin EventTrigger in the namespace it asks for", Label("FV"),
+		func() {
+			secretNamespace := randomString()
+			targetNamespace := createNamespace()
+			copyName := randomString()
+
+			source := createSourceConfigMap(randomString())
+			eventSource := createEventSource(secretNamespace)
+			eventTrigger := getGeneratorEventTrigger(eventSource.Name, source, copyName, nil)
+			eventTrigger.Spec.InstantiatedResourceNamespace = targetNamespace
+			Byf("Creating platform admin EventTrigger %s creating the generated ConfigMap in namespace %s",
+				eventTrigger.Name, targetNamespace)
+			Expect(k8sClient.Create(context.TODO(), eventTrigger)).To(Succeed())
+
+			workloadClient, err := getKindWorkloadClusterKubeconfig()
+			Expect(err).To(BeNil())
+
+			createNamespaceAndSecret(workloadClient, secretNamespace)
+			waitForEventReport(eventSource.Name)
+
+			Byf("Verifying ConfigMap %s is created in namespace %s and a ClusterProfile is created",
+				copyName, targetNamespace)
+			Eventually(func() bool {
+				data, err := getConfigMapData(targetNamespace, copyName)
+				if err != nil {
+					return false
+				}
+				return data[tenantDataKey] == source.Data[tenantDataKey] &&
+					countClusterProfiles(eventTrigger.Name) == 1
+			}, timeout, pollingInterval).Should(BeTrue())
+
+			Byf("Verifying ConfigMap %s is not created in namespace %s", copyName, sveltosNamespace)
+			Expect(configMapExists(sveltosNamespace, copyName)).To(BeFalse())
+
+			deleteEventTrigger(eventTrigger)
+			deleteEventSource(eventSource)
+
+			Byf("Verifying ConfigMap %s/%s is removed with the EventTrigger", targetNamespace, copyName)
+			Eventually(func() bool {
+				return !configMapExists(targetNamespace, copyName)
+			}, timeout, pollingInterval).Should(BeTrue())
+		})
+
+	// A tenant admin EventTrigger asks for the ConfigMap generated to be created in a namespace of its choice:
+	// event-manager creates it as the tenant ServiceAccount. While the ServiceAccount cannot create ConfigMaps in that
+	// namespace nothing is created, and nothing is created in the Sveltos namespace instead.
+	It("Creates the ConfigMap generated for a tenant EventTrigger, in the namespace it asks for, as the tenant ServiceAccount",
+		Label("FV"), func() {
+			tenantNamespace := randomString()
+			tenantName := randomString()
+			secretNamespace := randomString()
+			targetNamespace := createNamespace()
+			copyName := randomString()
+
+			source := createSourceConfigMap(randomString())
+			allowReadingConfigMap(tenantNamespace, tenantName, source)
+
+			eventSource := createEventSource(secretNamespace)
+			eventTrigger := getGeneratorEventTrigger(eventSource.Name, source, copyName,
+				getTenantLabels(tenantNamespace, tenantName))
+			eventTrigger.Spec.InstantiatedResourceNamespace = targetNamespace
+			Byf("Creating EventTrigger %s for tenant %s/%s creating the generated ConfigMap in namespace %s",
+				eventTrigger.Name, tenantNamespace, tenantName, targetNamespace)
+			Expect(k8sClient.Create(context.TODO(), eventTrigger)).To(Succeed())
+
+			workloadClient, err := getKindWorkloadClusterKubeconfig()
+			Expect(err).To(BeNil())
+
+			createNamespaceAndSecret(workloadClient, secretNamespace)
+			allowTenantEventSource(workloadClient, tenantNamespace, tenantName, secretNamespace)
+			waitForEventReport(eventSource.Name)
+
+			Byf("Verifying nothing is generated while the ServiceAccount cannot create ConfigMaps in namespace %s",
+				targetNamespace)
+			Consistently(func() bool {
+				return !configMapExists(targetNamespace, copyName) && !configMapExists(sveltosNamespace, copyName) &&
+					countClusterProfiles(eventTrigger.Name) == 0
+			}, consistentTime, pollingInterval).Should(BeTrue())
+
+			allowCreatingConfigMaps(targetNamespace, tenantNamespace, tenantName)
+
+			Byf("Verifying ConfigMap %s is created in namespace %s and a ClusterProfile is created",
+				copyName, targetNamespace)
+			Eventually(func() bool {
+				data, err := getConfigMapData(targetNamespace, copyName)
+				if err != nil {
+					return false
+				}
+				return data[tenantDataKey] == source.Data[tenantDataKey] &&
+					countClusterProfiles(eventTrigger.Name) == 1
+			}, timeout, pollingInterval).Should(BeTrue())
+
+			Byf("Verifying ConfigMap %s is not created in namespace %s", copyName, sveltosNamespace)
+			Expect(configMapExists(sveltosNamespace, copyName)).To(BeFalse())
+
+			deleteEventTrigger(eventTrigger)
+			deleteEventSource(eventSource)
+		})
 })
