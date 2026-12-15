@@ -160,3 +160,26 @@ func getServiceAccountReader(serviceAccountNamespace, serviceAccountName string)
 	tenantReaders.Store(key, reader)
 	return reader, nil
 }
+
+// getInstantiationConfig returns the rest.Config used to create, in the management cluster, a ConfigMap/Secret
+// instantiated from a referenced resource.
+// A resource in the Sveltos namespace is created with the event-manager own permissions. When asTenant is true and
+// the EventTrigger has the ServiceAccount labels (tenant admin), the resource is created as that ServiceAccount: the
+// namespace is chosen by the tenant, so Kubernetes RBAC must decide where the tenant can create.
+func getInstantiationConfig(eventTrigger *v1beta1.EventTrigger, asTenant bool) (*rest.Config, error) {
+	if err := validateEventTriggerAdmin(eventTrigger); err != nil {
+		return nil, err
+	}
+
+	adminNamespace, adminName := getEventTriggerAdmin(eventTrigger)
+	if !asTenant || adminName == "" {
+		return mgmtClusterConfig, nil
+	}
+
+	config := rest.CopyConfig(mgmtClusterConfig)
+	config.Impersonate = rest.ImpersonationConfig{
+		UserName: fmt.Sprintf("system:serviceaccount:%s:%s", adminNamespace, adminName),
+	}
+
+	return config, nil
+}

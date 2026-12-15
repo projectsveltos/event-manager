@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"reflect"
 	"strings"
 	"sync"
@@ -2282,12 +2283,13 @@ data:
 		Expect(testEnv.Create(context.TODO(), ns)).To(Succeed())
 		Expect(waitForObject(context.TODO(), testEnv.Client, ns)).To(Succeed())
 
-		// Secret not created because of generators, generators label missing
+		// Secret not created because of generators, generators label missing. The labels are copied: the generators
+		// label is added to lbls below.
 		secret1 := &corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      randomString(),
 				Namespace: clusterNamespace,
-				Labels:    lbls,
+				Labels:    maps.Clone(lbls),
 			},
 			Type: libsveltosv1beta1.ClusterProfileSecretType,
 		}
@@ -2297,7 +2299,7 @@ data:
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      randomString(),
 				Namespace: clusterNamespace,
-				Labels:    lbls,
+				Labels:    maps.Clone(lbls),
 			},
 		}
 
@@ -2336,39 +2338,26 @@ data:
 		Expect(controllers.DeleteInstantiatedFromGenerators(context.TODO(), testEnv.Client, clusterNamespace,
 			clusterName, clusterType, eventTrigger, eventReport, ceMap, logger)).To(Succeed())
 
-		// Secret1 must be deleted
+		// Secret and ConfigMap created because of generators (generators label present) must be deleted, whatever
+		// the namespace they are in: a generator can ask for the instantiated resources to be created in any namespace
 		Eventually(func() bool {
-			currentSecret := &corev1.Secret{}
 			err := testEnv.Get(context.TODO(),
-				types.NamespacedName{Namespace: secret1.Namespace, Name: secret1.Name}, currentSecret)
-			if err == nil {
-				return currentSecret.DeletionTimestamp.IsZero()
-			}
+				types.NamespacedName{Namespace: secret2.Namespace, Name: secret2.Name}, &corev1.Secret{})
 			return apierrors.IsNotFound(err)
 		}, timeout, pollingInterval).Should(BeTrue())
 
-		// ConfigMap1 must be deleted
 		Eventually(func() bool {
-			currentConfigMap := &corev1.ConfigMap{}
 			err := testEnv.Get(context.TODO(),
-				types.NamespacedName{Namespace: configMap1.Namespace, Name: configMap1.Name}, currentConfigMap)
-			if err == nil {
-				return currentConfigMap.DeletionTimestamp.IsZero()
-			}
+				types.NamespacedName{Namespace: configMap2.Namespace, Name: configMap2.Name}, &corev1.ConfigMap{})
 			return apierrors.IsNotFound(err)
 		}, timeout, pollingInterval).Should(BeTrue())
 
-		// Secret2 must exist
-		currentSecret := &corev1.Secret{}
-		err := testEnv.Get(context.TODO(),
-			types.NamespacedName{Namespace: secret2.Namespace, Name: secret2.Name}, currentSecret)
-		Expect(err).To(BeNil())
-
-		// ConfigMap2 must exist
-		currentConfigMap := &corev1.ConfigMap{}
-		err = testEnv.Get(context.TODO(),
-			types.NamespacedName{Namespace: configMap2.Namespace, Name: configMap2.Name}, currentConfigMap)
-		Expect(err).To(BeNil())
+		// Secret and ConfigMap not created because of generators (generators label missing) must exist
+		Expect(testEnv.Get(context.TODO(),
+			types.NamespacedName{Namespace: secret1.Namespace, Name: secret1.Name}, &corev1.Secret{})).To(Succeed())
+		Expect(testEnv.Get(context.TODO(),
+			types.NamespacedName{Namespace: configMap1.Namespace, Name: configMap1.Name},
+			&corev1.ConfigMap{})).To(Succeed())
 	})
 
 	It("removeClusterProfiles deletes ClusterProfiles from a previously referenced EventSource", func() {
