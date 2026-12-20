@@ -4,7 +4,7 @@ go 1.27.5
 
 require (
 	github.com/a8m/envsubst v1.4.3
-	github.com/onsi/ginkgo/v2 v2.38.0
+	github.com/onsi/ginkgo/v2 v2.39.1
 	golang.org/x/oauth2 v0.38.0
 	golang.org/x/tools v0.54.0
 	k8s.io/client-go v0.37.4
