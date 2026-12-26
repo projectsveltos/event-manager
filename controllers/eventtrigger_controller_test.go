@@ -21,6 +21,7 @@ import (
 	"sync"
 
 	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
@@ -635,5 +636,56 @@ var _ = Describe("EventTrigger: Reconciler", func() {
 				APIVersion: clusterSet2.Status.SelectedClusterRefs[i].APIVersion,
 			}))
 		}
+	})
+
+	It("getClustersFromClusterSets ignores a ClusterSet with the Spread selection policy and logs an error", func() {
+		packClusterSet := &libsveltosv1beta1.ClusterSet{
+			ObjectMeta: metav1.ObjectMeta{Name: randomString()},
+			Spec:       libsveltosv1beta1.Spec{SelectionPolicy: libsveltosv1beta1.SelectionPolicyPack},
+			Status: libsveltosv1beta1.Status{
+				SelectedClusterRefs: []corev1.ObjectReference{
+					{
+						Namespace: randomString(), Name: randomString(),
+						Kind: libsveltosv1beta1.SveltosClusterKind, APIVersion: libsveltosv1beta1.GroupVersion.String(),
+					},
+				},
+			},
+		}
+
+		// A Spread ClusterSet never has selected clusters: they are assigned per consumer. The cluster is set here
+		// only to verify the ClusterSet is skipped and not just empty.
+		spreadClusterSet := &libsveltosv1beta1.ClusterSet{
+			ObjectMeta: metav1.ObjectMeta{Name: randomString()},
+			Spec:       libsveltosv1beta1.Spec{SelectionPolicy: libsveltosv1beta1.SelectionPolicySpread},
+			Status: libsveltosv1beta1.Status{
+				SelectedClusterRefs: []corev1.ObjectReference{
+					{
+						Namespace: randomString(), Name: randomString(),
+						Kind: libsveltosv1beta1.SveltosClusterKind, APIVersion: libsveltosv1beta1.GroupVersion.String(),
+					},
+				},
+			},
+		}
+
+		initObjects := []client.Object{packClusterSet, spreadClusterSet}
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(initObjects...).Build()
+
+		reconciler := &controllers.EventTriggerReconciler{
+			Client: c,
+			Scheme: c.Scheme(),
+		}
+
+		var logged []string
+		recorder := funcr.New(func(_, args string) { logged = append(logged, args) },
+			funcr.Options{Verbosity: 10})
+
+		clusters, err := controllers.GetClustersFromClusterSets(reconciler, context.TODO(),
+			[]string{packClusterSet.Name, spreadClusterSet.Name}, recorder)
+		Expect(err).To(BeNil())
+		Expect(clusters).To(Equal(packClusterSet.Status.SelectedClusterRefs))
+
+		Expect(logged).To(HaveLen(1))
+		Expect(logged[0]).To(ContainSubstring(spreadClusterSet.Name))
+		Expect(logged[0]).To(ContainSubstring("selectionPolicy Spread"))
 	})
 })
