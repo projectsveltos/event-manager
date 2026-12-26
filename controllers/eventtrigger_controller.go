@@ -77,6 +77,13 @@ const (
 	configurationHash = "configurationHash"
 )
 
+var (
+	// errSpreadClusterSetNotSupported is logged when an EventTrigger references a ClusterSet with the Spread
+	// selection policy. Only ClusterProfile and Profile can consume such a ClusterSet.
+	errSpreadClusterSetNotSupported = errors.New(
+		"EventTrigger can not reference a ClusterSet with selectionPolicy Spread: use a ClusterSet with selectionPolicy Pack")
+)
+
 // EventTriggerReconciler reconciles a EventTrigger object
 type EventTriggerReconciler struct {
 	client.Client
@@ -674,6 +681,14 @@ func (r *EventTriggerReconciler) getClustersFromClusterSets(ctx context.Context,
 			}
 			logger.V(logs.LogInfo).Error(err, fmt.Sprintf("failed to get clusterset %s", clusterSetRefs[i]))
 			return nil, err
+		}
+
+		// With the Spread policy clusters are assigned to each consumer (ClusterProfile/Profile)
+		// and not selected once for all. An EventTrigger can not consume such an assignment.
+		if clusterSet.Spec.SelectionPolicy == libsveltosv1beta1.SelectionPolicySpread {
+			logger.V(logs.LogInfo).Error(errSpreadClusterSetNotSupported,
+				fmt.Sprintf("ClusterSet %s is ignored", clusterSetRefs[i]))
+			continue
 		}
 
 		if clusterSet.Status.SelectedClusterRefs != nil {
