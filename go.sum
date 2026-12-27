@@ -217,10 +217,10 @@ github.com/pkg/errors v0.9.1/go.mod h1:bwawxfHBFNV+L2hUp1rHADufV3IMtnDRdf1r5NINE
 github.com/pmezard/go-difflib v1.0.0/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=
 github.com/pmezard/go-difflib v1.0.1-0.20181226105442-5d4384ee4fb2 h1:Jamvg5psRIccs7FGNTlIRMkT8wgtp5eCXdBlqhYGL6U=
 github.com/pmezard/go-difflib v1.0.1-0.20181226105442-5d4384ee4fb2/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=
-github.com/projectsveltos/addon-controller v1.19.0 h1:wUzihBgecFq3EsRd39GSnqSu7c7q9i4MwESMtlhOvs4=
-github.com/projectsveltos/addon-controller v1.19.0/go.mod h1:Ob+6JuI0UeHaWtkvHZ4tJ7/qN3uS1qX7MC43w1hZRqM=
-github.com/projectsveltos/libsveltos v1.19.1-0.20261226092220-8da90be96a9c h1:d7TqGBb5obARP8tzP/++nDBZJsIe0nTdJdsP+71ie5g=
-github.com/projectsveltos/libsveltos v1.19.1-0.20261226092220-8da90be96a9c/go.mod h1:W1qyOmxpzGsTakqN1d1HZlV+YqpqZMeHXiChYmq7rL0=
+github.com/projectsveltos/addon-controller v1.19.1-0.20261227123558-6d8519f7d6ce h1:nLjtrxNHjAM4xmx7g+fVXWSk/pm/ARppuR0tlR6TG/E=
+github.com/projectsveltos/addon-controller v1.19.1-0.20261227123558-6d8519f7d6ce/go.mod h1:r1tFI4DGE6CKolc1k6A1PjfuoJaCO15RAdgZMbzQwo8=
+github.com/projectsveltos/libsveltos v1.19.1-0.20261226132514-6d84e9f35baa h1:8BzktxpR/afPF1JX0F7e24D8LNleFHaFYlFNXTT+/6k=
+github.com/projectsveltos/libsveltos v1.19.1-0.20261226132514-6d84e9f35baa/go.mod h1:W1qyOmxpzGsTakqN1d1HZlV+YqpqZMeHXiChYmq7rL0=
 github.com/prometheus/client_golang v1.25.0 h1:cDtW1TcFsMi1RJc8khwCKB4VhzwV04aKqbYtNOXuiK0=
 github.com/prometheus/client_golang v1.25.0/go.mod h1:j2X/4/kaQHLPnmyEU8zjmkndo1T317VpCIQEml8LTKk=
 github.com/prometheus/client_model v0.6.3 h1:O0jaTVAYNxTHYInEPFJt5I3+sN8zqBtVMPTB1qyxiEo=
