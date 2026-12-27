@@ -11,8 +11,8 @@ require (
 	github.com/onsi/ginkgo/v2 v2.39.1
 	github.com/onsi/gomega v1.47.1
 	github.com/pkg/errors v0.9.1
-	github.com/projectsveltos/addon-controller v1.19.0
-	github.com/projectsveltos/libsveltos v1.19.1-0.20261226092220-8da90be96a9c
+	github.com/projectsveltos/addon-controller v1.19.1-0.20261227123558-6d8519f7d6ce
+	github.com/projectsveltos/libsveltos v1.19.1-0.20261226132514-6d84e9f35baa
 	github.com/prometheus/client_golang v1.25.0
 	github.com/spf13/pflag v1.1.0
 	golang.org/x/text v0.45.0
